@@ -278,10 +278,29 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
       pintar();
     }
 
+    function irFecha(deltaDias) {
+      const d = new Date(fecha.value + 'T12:00:00');
+      d.setDate(d.getDate() + deltaDias);
+      fecha.value = d.toISOString().slice(0, 10);
+      cargar(false);
+    }
+
     function pintar() {
       const P = D.partidos;
       const todas = P.flatMap(a => a.sel.map(s => ({ a, s, id: a.g.partido + '|' + s.tipo })));
       todas.sort((x, y) => (bloq(x.s.estado) - bloq(y.s.estado)) || (y.s.prob - x.s.prob));
+
+      const bannerSinJornada = !P.length ? `
+      <div class="card w" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+        <div>
+          <h3 style="margin:0 0 4px 0">📅 Sin partidos programados en el calendario oficial de la NBA para ${D.fecha}</h3>
+          <span class="mut">La NBA no tiene juegos programados en esta fecha (ej. receso de Thanksgiving / descanso oficial). Puedes consultar la jornada anterior, la próxima jornada o la pestaña 📊 Historial & ROI.</span>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button onclick="irFecha(-1)">◀ Jornada anterior</button>
+          <button class="pri" onclick="irFecha(1)">Próxima jornada ▶</button>
+        </div>
+      </div>` : '';
 
       // --- 1. QUÉ APOSTAR HOY (Parley automático + Top por categoría) ---
       const eleg = todas.filter(x => !bloq(x.s.estado));
@@ -305,6 +324,7 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
 
       const gtdGames = P.filter(a => a.cuarentena);
       $('#apostar').innerHTML = `
+    ${bannerSinJornada}
     <div class="card hero">
       <h2>🎯 Parley Sugerido Hoy (Automático · Máx. 1 pata por partido) <span class="tag ok">${autoParley.length} patas limpias</span></h2>
       <p class="mut">Selecciones sin cuarentena GTD ni bloqueos, ordenadas por mayor probabilidad real. Cuotas de referencia automáticas (DraftKings / mercado US).</p>
