@@ -302,19 +302,25 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
         </div>
       </div>` : '';
 
-      // --- 1. QUÉ APOSTAR HOY (Parley automático + Top por categoría) ---
-      const eleg = todas.filter(x => !bloq(x.s.estado));
+      // --- 1. QUÉ APOSTAR HOY (Parley automático >= 65% prob conjunta + Top por categoría >= 65%) ---
+      const eleg = todas.filter(x => !bloq(x.s.estado) && x.s.prob >= 0.65);
       const autoParley = [], usados = new Set();
+      let pAcum = 1.0;
       for (const x of eleg) {
-        if (!usados.has(x.a.g.partido) && autoParley.length < 4) {
-          autoParley.push(x); usados.add(x.a.g.partido);
+        if (!usados.has(x.a.g.partido) && autoParley.length < 4 && (pAcum * x.s.prob >= 0.65)) {
+          autoParley.push(x);
+          usados.add(x.a.g.partido);
+          pAcum *= x.s.prob;
         }
+      }
+      if (autoParley.length < 2 || pAcum < 0.65) {
+        autoParley.length = 0;
       }
       const pComb = autoParley.reduce((p, x) => p * x.s.prob, 1);
       const cComb = autoParley.reduce((c, x) => c * x.s.cuota, 1);
 
       const topCat = (tipo, titulo, icono) => {
-        const lista = todas.filter(x => x.s.tipo === tipo && !bloq(x.s.estado)).slice(0, 4);
+        const lista = todas.filter(x => x.s.tipo === tipo && !bloq(x.s.estado) && x.s.prob >= 0.65).slice(0, 4);
         return `<div class="card"><h3>${icono} ${titulo}</h3>${lista.length ? `<table>
       <tr><th>#</th><th>Partido</th><th>Selección</th><th>Cuota</th><th>Prob.</th></tr>
       ${lista.map((x, i) => `<tr><td><b>${i + 1}</b></td><td>${mLogo(x.a.g)}<div class="mut">${x.a.g.hora}</div></td>
