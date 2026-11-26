@@ -11,13 +11,26 @@ from fastapi.responses import FileResponse, HTMLResponse
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
+from infrastructure.db_guard import (
+    DB_CANONICA,
+    DEPORTE_ID,
+    PUERTO_CANONICO,
+    SISTEMA_ID,
+    verificar_aislamiento_entorno,
+    verificar_identidad_bd,
+)
+
+_AISLAMIENTO_INFO = verificar_aislamiento_entorno()
+_IDENTIDAD_DB = verificar_identidad_bd(DB_CANONICA)
+
 import fuentes as F
 import historial as H
 import main as P
 
-app = FastAPI(title="NBA Parley Lab")
+app = FastAPI(title="NBA Parley Lab", version="1.2.0")
 CACHE = {}
 LOCK = threading.Lock()
+_LAST_VERIFY_TS = 0.0
 
 
 def _fecha(f):
@@ -57,11 +70,56 @@ def post_cuotas(fecha: str = None, datos: dict = Body(...)):
     return dict(ok=True, actualizado=d["hora"])
 
 
+@app.get("/api/health")
+def api_health():
+    aislamiento = verificar_aislamiento_entorno()
+    identidad = verificar_identidad_bd(DB_CANONICA)
+    res = H.resumen()
+    return dict(
+        ok=True,
+        sistema_id=SISTEMA_ID,
+        deporte=DEPORTE_ID,
+        puerto_canonico=PUERTO_CANONICO,
+        db_path=str(DB_CANONICA),
+        aislamiento_ok=aislamiento["ok"] and identidad["ok"],
+        total_picks=res.get("total", 0),
+        ganadas=res.get("ganadas", 0),
+        perdidas=res.get("perdidas", 0),
+        pendientes=res.get("pendientes", 0),
+    )
+
+
 @app.get("/api/historial")
 def api_historial(verificar: bool = False):
-    if verificar:
-        H.verificar_resultados()
+    global _LAST_VERIFY_TS
+    ahora = time.time()
+    if verificar or (ahora - _LAST_VERIFY_TS > 900):
+        try:
+            H.verificar_resultados()
+            _LAST_VERIFY_TS = ahora
+        except Exception as e:
+            print("Aviso en verificación ESPN:", e)
     return H.resumen()
+
+
+@app.get("/api/boletos")
+def api_listar_boletos():
+    return H.listar_boletos()
+
+
+@app.post("/api/boletos")
+def api_crear_boleto(datos: dict = Body(...)):
+    return H.guardar_boleto(datos)
+
+
+@app.patch("/api/boletos/{bid}")
+def api_estado_boleto(bid: int, datos: dict = Body(...)):
+    return H.estado_boleto(bid, datos.get("estado", "PENDIENTE"))
+
+
+@app.delete("/api/boletos/{bid}")
+def api_borrar_boleto(bid: int):
+    return H.borrar_boleto(bid)
 
 
 @app.get("/api/excel")
@@ -74,15 +132,16 @@ def excel(fecha: str = None):
 
 
 def programador():
-    """Recalcula la jornada de hoy cada 30 minutos."""
+    """Recalcula la jornada de hoy y verifica resultados pendientes cada 30 minutos."""
     while True:
         time.sleep(1800)
         try:
             _correr(_fecha(None))
+            H.verificar_resultados()
         except Exception as e:
             print("Error en actualización automática:", e)
 
 
 if __name__ == "__main__":
     threading.Thread(target=programador, daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=PUERTO_CANONICO)

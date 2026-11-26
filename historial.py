@@ -8,10 +8,17 @@ from pathlib import Path
 
 import fuentes as F
 import motor as M
+from infrastructure.db_guard import (
+    DB_CANONICA,
+    verificar_aislamiento_entorno,
+    verificar_identidad_bd,
+)
 
-DB = Path(__file__).parent / "historial.db"
+verificar_aislamiento_entorno()
+DB = DB_CANONICA
 BACKUPS = Path(__file__).parent / "backups"
 MODEL_VERSION = "nba_v2_drtg"
+verificar_identidad_bd(DB)
 
 
 def _backup_diario(fecha):
@@ -49,9 +56,90 @@ def _conn():
         fecha TEXT, game_id TEXT, partido TEXT, captured_at TEXT,
         ml_home REAL, ml_away REAL, total_line REAL, spread_home REAL
     )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS boletos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fecha TEXT, autor TEXT, tipo TEXT, stake REAL DEFAULT 1.0,
+        cuota_total REAL DEFAULT 1.0, nota TEXT DEFAULT '',
+        estado TEXT DEFAULT 'PENDIENTE',
+        created_at TEXT DEFAULT (datetime('now'))
+    )""")
+    b_cols = {r[1] for r in c.execute("PRAGMA table_info(boletos)").fetchall()}
+    for col_def in (
+        ("autor", "TEXT DEFAULT 'Usuario'"),
+        ("tipo", "TEXT DEFAULT 'Parley'"),
+        ("stake", "REAL DEFAULT 1.0"),
+        ("cuota_total", "REAL DEFAULT 1.0"),
+        ("nota", "TEXT DEFAULT ''"),
+        ("estado", "TEXT DEFAULT 'PENDIENTE'"),
+    ):
+        if col_def[0] not in b_cols:
+            c.execute(f"ALTER TABLE boletos ADD COLUMN {col_def[0]} {col_def[1]}")
+    c.execute("""CREATE TABLE IF NOT EXISTS boletos_patas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        boleto_id INTEGER, partido TEXT, seleccion TEXT,
+        cuota REAL DEFAULT 1.0, resultado TEXT DEFAULT 'PENDIENTE',
+        FOREIGN KEY(boleto_id) REFERENCES boletos(id) ON DELETE CASCADE
+    )""")
+    bp_cols = {r[1] for r in c.execute("PRAGMA table_info(boletos_patas)").fetchall()}
+    for col_def in (
+        ("partido", "TEXT DEFAULT 'NBA'"),
+        ("seleccion", "TEXT DEFAULT ''"),
+        ("cuota", "REAL DEFAULT 1.0"),
+        ("resultado", "TEXT DEFAULT 'PENDIENTE'"),
+    ):
+        if col_def[0] not in bp_cols:
+            c.execute(f"ALTER TABLE boletos_patas ADD COLUMN {col_def[0]} {col_def[1]}")
     c.execute("CREATE INDEX IF NOT EXISTS idx_picks_fecha ON picks(fecha)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_odds_game ON odds_snapshots(game_id)")
     return c
+
+
+def recuperar_odds_snapshot(fecha, game_id, partido=None):
+    """Recupera cuotas pre-partido desde odds_snapshots o picks en SQLite."""
+    with _conn() as c:
+        r = c.execute(
+            """SELECT total_line, spread_home, ml_home, ml_away
+               FROM odds_snapshots
+               WHERE (game_id=? OR (fecha=? AND partido=?)) AND total_line IS NOT NULL
+               ORDER BY id DESC LIMIT 1""",
+            (str(game_id), str(fecha), str(partido or "")),
+        ).fetchone()
+        if r and r["total_line"] is not None:
+            return dict(
+                total=float(r["total_line"]),
+                total_open=float(r["total_line"]),
+                spread_home=float(r["spread_home"]) if r["spread_home"] is not None else 0.0,
+                spread_open=float(r["spread_home"]) if r["spread_home"] is not None else 0.0,
+                ml_home=float(r["ml_home"]) if r["ml_home"] is not None else None,
+                ml_away=float(r["ml_away"]) if r["ml_away"] is not None else None,
+                ml_home_open=float(r["ml_home"]) if r["ml_home"] is not None else None,
+            )
+        rows = c.execute(
+            """SELECT mercado, cuota, linea_alt FROM picks
+               WHERE game_id=? OR (fecha=? AND partido=?)""",
+            (str(game_id), str(fecha), str(partido or "")),
+        ).fetchall()
+        if rows:
+            tot_val = None
+            ml_h = None
+            for pr in rows:
+                if "UNDER" in (pr["mercado"] or "") and pr["linea_alt"]:
+                    tot_val = round(float(pr["linea_alt"]) - M.COLCHON, 1)
+                elif "OVER" in (pr["mercado"] or "") and pr["linea_alt"] and tot_val is None:
+                    tot_val = round(float(pr["linea_alt"]) + M.COLCHON, 1)
+                elif pr["mercado"] == "Ganador (P+)" and pr["cuota"]:
+                    ml_h = float(pr["cuota"])
+            if tot_val is not None:
+                return dict(
+                    total=tot_val,
+                    total_open=tot_val,
+                    spread_home=0.0,
+                    spread_open=0.0,
+                    ml_home=ml_h,
+                    ml_away=None,
+                    ml_home_open=ml_h,
+                )
+    return {}
 
 
 def _linea_de(texto):
@@ -277,3 +365,117 @@ def resumen():
         por_mercado=diag_mercados,
         picks=rows[:500],
     )
+
+
+def listar_boletos():
+    """Lista todos los boletos reales y calcula el rendimiento por autor."""
+    with _conn() as c:
+        b_rows = [dict(r) for r in c.execute("SELECT * FROM boletos ORDER BY fecha DESC, id DESC").fetchall()]
+        p_rows = [dict(r) for r in c.execute("SELECT * FROM boletos_patas ORDER BY id ASC").fetchall()]
+    patas_por_b = {}
+    for p in p_rows:
+        patas_por_b.setdefault(p["boleto_id"], []).append(p)
+    por_autor = {}
+    for b in b_rows:
+        b["patas"] = patas_por_b.get(b["id"], [])
+        aut = b.get("autor") or "Usuario"
+        st = float(b.get("stake") or 1.0)
+        ct = float(b.get("cuota_total") or 1.0)
+        a = por_autor.setdefault(
+            aut,
+            dict(
+                autor=aut,
+                total=0,
+                ganadas=0,
+                perdidas=0,
+                pendientes=0,
+                stake_total=0.0,
+                stake_dec=0.0,
+                beneficio_u=0.0,
+            ),
+        )
+        a["total"] += 1
+        a["stake_total"] = round(a["stake_total"] + st, 2)
+        if b["estado"] == "GANADA":
+            a["ganadas"] += 1
+            a["stake_dec"] += st
+            a["beneficio_u"] = round(a["beneficio_u"] + st * (ct - 1.0), 2)
+        elif b["estado"] == "PERDIDA":
+            a["perdidas"] += 1
+            a["stake_dec"] += st
+            a["beneficio_u"] = round(a["beneficio_u"] - st, 2)
+        else:
+            a["pendientes"] += 1
+
+    autores_list = []
+    for a in por_autor.values():
+        dec = a["ganadas"] + a["perdidas"]
+        autores_list.append(
+            dict(
+                autor=a["autor"],
+                total=a["total"],
+                ganadas=a["ganadas"],
+                perdidas=a["perdidas"],
+                pendientes=a["pendientes"],
+                stake_total=a["stake_total"],
+                acierto=round(a["ganadas"] / dec, 4) if dec else None,
+                roi=round(a["beneficio_u"] / a["stake_dec"], 4) if a["stake_dec"] > 0 else None,
+                beneficio_u=a["beneficio_u"],
+            )
+        )
+    autores_list.sort(key=lambda x: (-x["beneficio_u"], -x["total"]))
+    return dict(boletos=b_rows, por_autor=autores_list)
+
+
+def guardar_boleto(datos: dict):
+    """Registra un nuevo boleto real con sus patas."""
+    fecha = str(datos.get("fecha") or dt.datetime.now(F.VET).date())
+    autor = str(datos.get("autor") or "Miguel").strip() or "Miguel"
+    tipo = str(datos.get("tipo") or "Parley").strip()
+    stake = float(datos.get("stake") or 1.0)
+    nota = str(datos.get("nota") or "").strip()
+    patas = datos.get("patas") or []
+    cuota_calc = 1.0
+    for p in patas:
+        c_p = float(p.get("cuota") or 1.0)
+        if c_p > 1.0:
+            cuota_calc *= c_p
+    cuota_total = float(datos.get("cuota_total") or round(cuota_calc, 2) or 1.0)
+    with _conn() as c:
+        cur = c.execute(
+            """INSERT INTO boletos (fecha, autor, tipo, stake, cuota_total, nota, estado)
+               VALUES (?,?,?,?,?,?,'PENDIENTE')""",
+            (fecha, autor, tipo, stake, round(cuota_total, 2), nota),
+        )
+        bid = cur.lastrowid
+        for p in patas:
+            c.execute(
+                """INSERT INTO boletos_patas (boleto_id, partido, seleccion, cuota, resultado)
+                   VALUES (?,?,?,?,?)""",
+                (
+                    bid,
+                    str(p.get("partido") or "NBA"),
+                    str(p.get("seleccion") or ""),
+                    float(p.get("cuota") or 1.0),
+                    str(p.get("resultado") or "PENDIENTE"),
+                ),
+            )
+    return dict(ok=True, id=bid)
+
+
+def estado_boleto(bid: int, estado: str):
+    est = str(estado or "PENDIENTE").upper()
+    if est not in ("GANADA", "PERDIDA", "NULA", "PENDIENTE"):
+        est = "PENDIENTE"
+    with _conn() as c:
+        c.execute("UPDATE boletos SET estado=? WHERE id=?", (est, int(bid)))
+        c.execute("UPDATE boletos_patas SET resultado=? WHERE boleto_id=?", (est, int(bid)))
+    return dict(ok=True, id=bid, estado=est)
+
+
+def borrar_boleto(bid: int):
+    with _conn() as c:
+        c.execute("DELETE FROM boletos_patas WHERE boleto_id=?", (int(bid),))
+        c.execute("DELETE FROM boletos WHERE id=?", (int(bid),))
+    return dict(ok=True, id=bid)
+

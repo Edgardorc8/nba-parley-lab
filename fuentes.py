@@ -15,22 +15,30 @@ BBREF_FIX = {"LA Clippers": "Los Angeles Clippers"}
 
 
 def http(url, ttl=1800, raw=False):
-    """GET con caché en disco, reintentos y pausa cortés entre peticiones."""
+    """GET con caché en disco, fallback stale-if-error si falla la red/403, y pausa cortés."""
     key = CACHE / (re.sub(r"\W", "_", url)[-150:] + ".cache")
     if key.exists() and time.time() - key.stat().st_mtime < ttl:
         txt = key.read_text(encoding="utf-8")
     else:
-        for i in range(3):
+        txt = None
+        last_err = None
+        tries = 1 if key.exists() else 2
+        for i in range(tries):
             try:
                 req = urllib.request.Request(url, headers=UA)
-                txt = urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+                txt = urllib.request.urlopen(req, timeout=12).read().decode("utf-8")
+                key.write_text(txt, encoding="utf-8")
+                time.sleep(0.3)
                 break
-            except Exception:
-                if i == 2:
-                    raise
-                time.sleep(4)
-        key.write_text(txt, encoding="utf-8")
-        time.sleep(1.0)
+            except Exception as e:
+                last_err = e
+                if i < tries - 1:
+                    time.sleep(1.0)
+        if txt is None:
+            if key.exists():
+                txt = key.read_text(encoding="utf-8")
+            else:
+                raise last_err
     return txt if raw else json.loads(txt)
 
 
@@ -79,8 +87,40 @@ def partidos(fecha):
     return out
 
 
+def cuotas_resumen(game_id):
+    """Recupera cuotas de cierre/apertura desde ESPN summary (pickcenter) cuando scoreboard ya no las incluye."""
+    try:
+        d = http(f"{ESPN}/summary?event={game_id}", ttl=86400)
+        pc = (d.get("pickcenter") or [{}])[0]
+        if not pc:
+            return {}
+        ml = pc.get("moneyline", {})
+        tot = pc.get("total", {})
+        ps = pc.get("pointSpread", {})
+        hto = pc.get("homeTeamOdds") or {}
+        ato = pc.get("awayTeamOdds") or {}
+        total_val = pc.get("overUnder") or _num(tot.get("over", {}).get("close", {}).get("line"))
+        spread_val = pc.get("spread")
+        if spread_val is None:
+            spread_val = _num(ps.get("home", {}).get("close", {}).get("line"))
+        return dict(
+            total=float(total_val) if total_val is not None else None,
+            total_open=_num(tot.get("over", {}).get("open", {}).get("line")),
+            spread_home=float(spread_val) if spread_val is not None else None,
+            spread_open=_num(ps.get("home", {}).get("open", {}).get("line")),
+            ml_home=am2dec(ml.get("home", {}).get("close", {}).get("odds") or hto.get("moneyLine")),
+            ml_away=am2dec(ml.get("away", {}).get("close", {}).get("odds") or ato.get("moneyLine")),
+            ml_home_open=am2dec(ml.get("home", {}).get("open", {}).get("odds")),
+        )
+    except Exception:
+        return {}
+
+
 def lesiones():
-    d = http(f"{ESPN}/injuries", ttl=900)
+    try:
+        d = http(f"{ESPN}/injuries", ttl=900)
+    except Exception:
+        return {}
     res = {}
     for t in d.get("injuries", []):
         res[str(t["id"])] = [dict(jugador=i.get("athlete", {}).get("displayName", "?"),
@@ -91,7 +131,10 @@ def lesiones():
 
 
 def ultimos5(team_id):
-    d = http(f"{ESPN}/teams/{team_id}/schedule", ttl=3600)
+    try:
+        d = http(f"{ESPN}/teams/{team_id}/schedule", ttl=3600)
+    except Exception:
+        return []
     hechos = [e for e in d.get("events", []) if e["competitions"][0]["status"]["type"].get("completed")]
     out = []
     for e in hechos[-5:]:
@@ -102,13 +145,16 @@ def ultimos5(team_id):
         period = int(c["status"].get("period", 4) or 4)
         pf48, pa48 = pf, pa
         if period > 4:  # prórroga: reconstruir marcador de 48 min
-            sm = http(f"{ESPN}/summary?event={e['id']}", ttl=86400 * 30)
-            for x in sm["header"]["competitions"][0]["competitors"]:
-                reg = sum(float(l.get("displayValue", 0) or 0) for l in x.get("linescores", [])[:4])
-                if x["team"]["id"] == str(team_id):
-                    pf48 = reg
-                else:
-                    pa48 = reg
+            try:
+                sm = http(f"{ESPN}/summary?event={e['id']}", ttl=86400 * 30)
+                for x in sm["header"]["competitions"][0]["competitors"]:
+                    reg = sum(float(l.get("displayValue", 0) or 0) for l in x.get("linescores", [])[:4])
+                    if x["team"]["id"] == str(team_id):
+                        pf48 = reg
+                    else:
+                        pa48 = reg
+            except Exception:
+                pass
         out.append(dict(fecha=e["date"][:10], rival=op["team"]["abbreviation"],
                         cond="Local" if me["homeAway"] == "home" else "Visita",
                         pf=pf, pa=pa, pf48=pf48, pa48=pa48, ot=max(0, period - 4)))

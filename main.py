@@ -60,7 +60,7 @@ def analizar(fecha, log=print):
     lg = stats.get("League Average")
     casa = leer_cuotas(fecha, juegos)
 
-    # Guardar/restaurar cuotas pre-partido para que ESPN no borre el partido al iniciar
+    # Guardar/restaurar cuotas pre-partido para que ESPN no borre el partido al iniciar o finalizar
     odds_file = F.CACHE / f"odds_{fecha:%Y%m%d}.json"
     saved_odds = json.loads(odds_file.read_text(encoding="utf-8")) if odds_file.exists() else {}
     changed_odds = False
@@ -69,16 +69,58 @@ def analizar(fecha, log=print):
         if g["dk"].get("total") is not None:
             saved_odds[gid] = g["dk"]
             changed_odds = True
-        elif gid in saved_odds:
+        elif gid in saved_odds and saved_odds[gid].get("total") is not None:
             g["dk"] = saved_odds[gid]
+        else:
+            # 1) Intentar recuperar de odds_snapshots / picks en historial.db
+            snap = H.recuperar_odds_snapshot(fecha, gid, g["partido"])
+            if snap.get("total") is not None:
+                g["dk"] = snap
+                saved_odds[gid] = snap
+                changed_odds = True
+            else:
+                # 2) Intentar recuperar de ESPN summary -> pickcenter (conserva línea de cierre)
+                pc_odds = F.cuotas_resumen(gid)
+                if pc_odds.get("total") is not None:
+                    g["dk"] = pc_odds
+                    saved_odds[gid] = pc_odds
+                    changed_odds = True
+                else:
+                    # 3) Intentar recuperar desde plantilla CSV TriunfoBet si existe
+                    cc_csv = casa.get(g["partido"], {})
+                    u_l, o_l = cc_csv.get("under_linea"), cc_csv.get("over_linea")
+                    if u_l or o_l:
+                        t_est = round((float(u_l) - M.COLCHON) if u_l else (float(o_l) + M.COLCHON), 1)
+                        g["dk"] = dict(
+                            total=t_est,
+                            total_open=t_est,
+                            spread_home=0.0,
+                            spread_open=0.0,
+                            ml_home=cc_csv.get("ganador_cuota"),
+                            ml_away=None,
+                            ml_home_open=cc_csv.get("ganador_cuota"),
+                        )
     if changed_odds:
         odds_file.write_text(json.dumps(saved_odds), encoding="utf-8")
 
     analisis = []
     for g in juegos:
         sh, sa = F.stats_de(stats, g["home"]["nombre"]), F.stats_de(stats, g["away"]["nombre"])
-        if not sh or not sa or not g["dk"]["total"]:
-            log(f"  ! {g['partido']}: faltan stats o línea, se omite"); continue
+        if not sh or not sa:
+            log(f"  ! {g['partido']}: faltan stats de equipo, se omite"); continue
+        if not g["dk"].get("total"):
+            # Fallback estadístico para jornadas pasadas sin snapshot previo
+            t_fb = round((sh["ppg"] + sa["ppg"]) * 2) / 2
+            g["dk"] = dict(
+                total=t_fb,
+                total_open=t_fb,
+                spread_home=0.0,
+                spread_open=0.0,
+                ml_home=None,
+                ml_away=None,
+                ml_home_open=None,
+                linea_estimada=True,
+            )
         l5h, l5a = F.ultimos5(g["home"]["id"]), F.ultimos5(g["away"]["id"])
         oh, gh, mh = M.clasificar_lesiones(les.get(g["home"]["id"], []), mins)
         oa, ga, ma = M.clasificar_lesiones(les.get(g["away"]["id"], []), mins)
