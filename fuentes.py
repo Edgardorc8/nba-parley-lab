@@ -79,6 +79,8 @@ def partidos(fecha):
             total_open=_num(tot.get("over", {}).get("open", {}).get("line")),
             spread_home=o.get("spread"),
             spread_open=_num(ps.get("home", {}).get("open", {}).get("line")),
+            spread_home_odds=am2dec(ps.get("home", {}).get("close", {}).get("odds")),
+            spread_away_odds=am2dec(ps.get("away", {}).get("close", {}).get("odds")),
             ml_home=am2dec(ml.get("home", {}).get("close", {}).get("odds")),
             ml_away=am2dec(ml.get("away", {}).get("close", {}).get("odds")),
             ml_home_open=am2dec(ml.get("home", {}).get("open", {}).get("odds")),
@@ -108,6 +110,8 @@ def cuotas_resumen(game_id):
             total_open=_num(tot.get("over", {}).get("open", {}).get("line")),
             spread_home=float(spread_val) if spread_val is not None else None,
             spread_open=_num(ps.get("home", {}).get("open", {}).get("line")),
+            spread_home_odds=am2dec(ps.get("home", {}).get("close", {}).get("odds") or hto.get("spreadOdds")),
+            spread_away_odds=am2dec(ps.get("away", {}).get("close", {}).get("odds") or ato.get("spreadOdds")),
             ml_home=am2dec(ml.get("home", {}).get("close", {}).get("odds") or hto.get("moneyLine")),
             ml_away=am2dec(ml.get("away", {}).get("close", {}).get("odds") or ato.get("moneyLine")),
             ml_home_open=am2dec(ml.get("home", {}).get("open", {}).get("odds")),
@@ -228,7 +232,8 @@ def minutos_jugadores(temporada=2027):
             nombre=raw_name, mpg=_num(c.get("mp_per_g")) or 0,
             gs_ratio=(_num(c.get("games_started")) or 0) / g if g else 0,
             equipo=c.get("team_name_abbr"), bpm=0.0,
-            ppg=_num(c.get("pts_per_g")) or 0, rpg=_num(c.get("trb_per_g")) or 0, apg=_num(c.get("ast_per_g")) or 0,
+            ppg=_num(c.get("pts_per_g")) or 0, rpg=_num(c.get("trb_per_g")) or 0,
+            apg=_num(c.get("ast_per_g")) or 0, fg3=_num(c.get("fg3_per_g")) or 0,
         )
     try:
         ha = http(f"https://www.basketball-reference.com/leagues/NBA_{temporada}_advanced.html", ttl=6 * 3600, raw=True)

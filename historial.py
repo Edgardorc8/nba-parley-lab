@@ -17,7 +17,7 @@ from infrastructure.db_guard import (
 verificar_aislamiento_entorno()
 DB = DB_CANONICA
 BACKUPS = Path(__file__).parent / "backups"
-MODEL_VERSION = "nba_v2_drtg"
+MODEL_VERSION = "nba_v3_handicaps_mercados"
 verificar_identidad_bd(DB)
 
 
@@ -54,8 +54,13 @@ def _conn():
     c.execute("""CREATE TABLE IF NOT EXISTS odds_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         fecha TEXT, game_id TEXT, partido TEXT, captured_at TEXT,
-        ml_home REAL, ml_away REAL, total_line REAL, spread_home REAL
+        ml_home REAL, ml_away REAL, total_line REAL, spread_home REAL,
+        spread_home_odds REAL, spread_away_odds REAL
     )""")
+    o_cols = {r[1] for r in c.execute("PRAGMA table_info(odds_snapshots)").fetchall()}
+    for col_def in (("spread_home_odds", "REAL"), ("spread_away_odds", "REAL")):
+        if col_def[0] not in o_cols:
+            c.execute(f"ALTER TABLE odds_snapshots ADD COLUMN {col_def[0]} {col_def[1]}")
     c.execute("""CREATE TABLE IF NOT EXISTS boletos (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         fecha TEXT, autor TEXT, tipo TEXT, stake REAL DEFAULT 1.0,
@@ -98,7 +103,7 @@ def recuperar_odds_snapshot(fecha, game_id, partido=None):
     """Recupera cuotas pre-partido desde odds_snapshots o picks en SQLite."""
     with _conn() as c:
         r = c.execute(
-            """SELECT total_line, spread_home, ml_home, ml_away
+            """SELECT total_line, spread_home, spread_home_odds, spread_away_odds, ml_home, ml_away
                FROM odds_snapshots
                WHERE (game_id=? OR (fecha=? AND partido=?)) AND total_line IS NOT NULL
                ORDER BY id DESC LIMIT 1""",
@@ -110,6 +115,8 @@ def recuperar_odds_snapshot(fecha, game_id, partido=None):
                 total_open=float(r["total_line"]),
                 spread_home=float(r["spread_home"]) if r["spread_home"] is not None else 0.0,
                 spread_open=float(r["spread_home"]) if r["spread_home"] is not None else 0.0,
+                spread_home_odds=float(r["spread_home_odds"]) if r["spread_home_odds"] is not None else None,
+                spread_away_odds=float(r["spread_away_odds"]) if r["spread_away_odds"] is not None else None,
                 ml_home=float(r["ml_home"]) if r["ml_home"] is not None else None,
                 ml_away=float(r["ml_away"]) if r["ml_away"] is not None else None,
                 ml_home_open=float(r["ml_home"]) if r["ml_home"] is not None else None,
@@ -157,10 +164,12 @@ def registrar_jornada(fecha, partidos):
             dk = g.get("dk") or {}
             if dk.get("total") is not None:
                 c.execute("""INSERT INTO odds_snapshots
-                    (fecha, game_id, partido, captured_at, ml_home, ml_away, total_line, spread_home)
-                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (fecha, game_id, partido, captured_at, ml_home, ml_away, total_line, spread_home,
+                     spread_home_odds, spread_away_odds)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (str(fecha), g["id"], g["partido"], ahora, dk.get("ml_home"), dk.get("ml_away"),
-                     dk.get("total"), dk.get("spread_home")))
+                     dk.get("total"), dk.get("spread_home"),
+                     dk.get("spread_home_odds"), dk.get("spread_away_odds")))
             for s in a["sel"]:
                 if M.bloqueado(s["estado"]):
                     continue
@@ -218,6 +227,7 @@ def _boxscore_stats(game_id):
             i_pts = _idx("PTS", "POINTS")
             i_reb = _idx("REB", "REBOUNDS")
             i_ast = _idx("AST", "ASSISTS")
+            i_3pt = _idx("3PT", "3PM", "FG3M")
             for ath in cat.get("athletes", []):
                 nom = ath.get("athlete", {}).get("displayName", "")
                 vals = ath.get("stats", [])
@@ -226,18 +236,37 @@ def _boxscore_stats(game_id):
                 def _v(idx):
                     if idx is None or idx >= len(vals):
                         return 0
+                    raw = str(vals[idx]).strip()
+                    if "-" in raw:
+                        raw = raw.split("-", 1)[0]
                     try:
-                        return int(float(vals[idx]))
+                        return int(float(raw))
                     except ValueError:
                         return 0
-                stats[F.norm(nom)] = dict(PTS=_v(i_pts), REB=_v(i_reb), AST=_v(i_ast))
+                stats[F.norm(nom)] = dict(PTS=_v(i_pts), REB=_v(i_reb), AST=_v(i_ast), FG3M=_v(i_3pt))
     return stats
 
 
+def _linescores_resumen(game_id):
+    """Fallback para obtener parciales por cuarto desde ESPN summary."""
+    try:
+        sm = F.http(f"{F.ESPN}/summary?event={game_id}", ttl=86400 * 30)
+        comps = sm.get("header", {}).get("competitions", [{}])[0].get("competitors", [])
+        res = {"home": [], "away": []}
+        for x in comps:
+            side = x.get("homeAway")
+            if side in res:
+                res[side] = [float(l.get("displayValue", 0) or 0) for l in x.get("linescores", [])]
+        return res["away"], res["home"]
+    except Exception:
+        return [], []
+
+
 def verificar_resultados():
-    """Consulta ESPN (marcadores + boxscore de jugadores) y liquida GANADA/PERDIDA/PUSH."""
+    """Consulta ESPN (marcadores + parciales por cuarto + boxscore) y liquida GANADA/PERDIDA/PUSH."""
     liquidados = 0
     box_cache = {}
+    ls_cache = {}
     with _conn() as c:
         fechas = [r["fecha"] for r in c.execute("SELECT DISTINCT fecha FROM picks WHERE resultado='PENDIENTE'")]
         for f_str in fechas:
@@ -254,42 +283,94 @@ def verificar_resultados():
                 teams = {x["homeAway"]: x for x in comp["competitors"]}
                 sh = int(float(teams["home"]["score"]))
                 sa = int(float(teams["away"]["score"]))
-                finales[e["id"]] = (sa, sh, sa + sh)
+                ls_h = [float(l.get("value", l.get("displayValue", 0)) or 0) for l in teams["home"].get("linescores", [])]
+                ls_a = [float(l.get("value", l.get("displayValue", 0)) or 0) for l in teams["away"].get("linescores", [])]
+                finales[e["id"]] = (sa, sh, sa + sh, ls_a, ls_h)
             if not finales:
                 continue
             for r in c.execute("SELECT * FROM picks WHERE fecha=? AND resultado='PENDIENTE'", (f_str,)).fetchall():
                 gid = r["game_id"]
                 if gid not in finales:
                     continue
-                sa, sh, tot = finales[gid]
+                sa, sh, tot, ls_a, ls_h = finales[gid]
                 marc = f"{sa}-{sh} ({tot})"
                 res = "PENDIENTE"
-                if r["mercado"] == "Ganador (P+)":
-                    eligio_home = r["home_nombre"] in r["seleccion"]
+                mkt = r["mercado"] or ""
+                sel_txt = r["seleccion"] or ""
+
+                if mkt == "Ganador (P+)":
+                    eligio_home = r["home_nombre"] in sel_txt
                     gano = (sh > sa) if eligio_home else (sa > sh)
                     res = "GANADA" if gano else "PERDIDA"
-                elif r["mercado"] == "Total Alt. UNDER" and r["linea_alt"] is not None:
+                elif mkt in ("Hándicap Estándar", "Hándicap Alt. Local", "Hándicap Alt. Visita") and r["linea_alt"] is not None:
+                    eligio_home = (mkt == "Hándicap Alt. Local") or (r["home_nombre"] in sel_txt)
+                    diff = ((sh - sa) if eligio_home else (sa - sh)) + float(r["linea_alt"])
+                    res = "GANADA" if diff > 0 else ("PUSH" if diff == 0 else "PERDIDA")
+                elif mkt == "Total Alt. UNDER" and r["linea_alt"] is not None:
                     res = "GANADA" if tot < r["linea_alt"] else ("PUSH" if tot == r["linea_alt"] else "PERDIDA")
-                elif r["mercado"] == "Total Alt. OVER" and r["linea_alt"] is not None:
+                elif mkt == "Total Alt. OVER" and r["linea_alt"] is not None:
                     res = "GANADA" if tot > r["linea_alt"] else ("PUSH" if tot == r["linea_alt"] else "PERDIDA")
-                elif r["mercado"].startswith("Prop ") and r["linea_alt"] is not None:
+                elif mkt in ("Total Equipo Local Alt.", "Total Equipo Visita Alt.") and r["linea_alt"] is not None:
+                    pts_eq = sh if "Local" in mkt else sa
+                    es_under = "Under" in sel_txt
+                    marc = f"{pts_eq} pts ({sa}-{sh})"
+                    if es_under:
+                        res = "GANADA" if pts_eq < r["linea_alt"] else ("PUSH" if pts_eq == r["linea_alt"] else "PERDIDA")
+                    else:
+                        res = "GANADA" if pts_eq > r["linea_alt"] else ("PUSH" if pts_eq == r["linea_alt"] else "PERDIDA")
+                elif mkt in ("1H Total Alt.", "1H Hándicap Alt.", "1Q Hándicap Alt.") and r["linea_alt"] is not None:
+                    if len(ls_h) < 2 or len(ls_a) < 2:
+                        if gid not in ls_cache:
+                            ls_cache[gid] = _linescores_resumen(gid)
+                        ls_a, ls_h = ls_cache[gid]
+                    if mkt == "1H Total Alt." and len(ls_h) >= 2 and len(ls_a) >= 2:
+                        sa_1h, sh_1h = ls_a[0] + ls_a[1], ls_h[0] + ls_h[1]
+                        tot_1h = sa_1h + sh_1h
+                        marc = f"1H {int(sa_1h)}-{int(sh_1h)} ({int(tot_1h)})"
+                        if "Under" in sel_txt:
+                            res = "GANADA" if tot_1h < r["linea_alt"] else ("PUSH" if tot_1h == r["linea_alt"] else "PERDIDA")
+                        else:
+                            res = "GANADA" if tot_1h > r["linea_alt"] else ("PUSH" if tot_1h == r["linea_alt"] else "PERDIDA")
+                    elif mkt == "1H Hándicap Alt." and len(ls_h) >= 2 and len(ls_a) >= 2:
+                        sa_1h, sh_1h = ls_a[0] + ls_a[1], ls_h[0] + ls_h[1]
+                        marc = f"1H {int(sa_1h)}-{int(sh_1h)}"
+                        eligio_home = r["home_nombre"] in sel_txt
+                        diff = ((sh_1h - sa_1h) if eligio_home else (sa_1h - sh_1h)) + float(r["linea_alt"])
+                        res = "GANADA" if diff > 0 else ("PUSH" if diff == 0 else "PERDIDA")
+                    elif mkt == "1Q Hándicap Alt." and len(ls_h) >= 1 and len(ls_a) >= 1:
+                        sa_1q, sh_1q = ls_a[0], ls_h[0]
+                        marc = f"1Q {int(sa_1q)}-{int(sh_1q)}"
+                        eligio_home = r["home_nombre"] in sel_txt
+                        diff = ((sh_1q - sa_1q) if eligio_home else (sa_1q - sh_1q)) + float(r["linea_alt"])
+                        res = "GANADA" if diff > 0 else ("PUSH" if diff == 0 else "PERDIDA")
+                elif mkt.startswith("Prop "):
                     if gid not in box_cache:
                         box_cache[gid] = _boxscore_stats(gid)
                     # mercado = "Prop ASISTENCIAS · LeBron James"
-                    partes = r["mercado"].split(" · ", 1)
+                    partes = mkt.split(" · ", 1)
                     cat = partes[0].replace("Prop ", "").strip()
                     jug = F.norm(partes[1]) if len(partes) > 1 else ""
                     st = box_cache[gid].get(jug)
                     if st is not None:
-                        val = (
-                            st["PTS"] if cat == "PUNTOS" else
-                            st["REB"] if cat == "REBOTES" else
-                            st["AST"] if cat == "ASISTENCIAS" else
-                            st["REB"] + st["AST"] if cat == "R+A" else
-                            st["PTS"] + st["REB"] + st["AST"]
-                        )
-                        marc = f"{val} {cat}"
-                        res = "GANADA" if val > r["linea_alt"] else "PERDIDA"
+                        if cat == "DOBLE-DOBLE":
+                            dobles = sum(1 for v in (st["PTS"], st["REB"], st["AST"]) if v >= 10)
+                            marc = f"{st['PTS']}P/{st['REB']}R/{st['AST']}A"
+                            res = "GANADA" if dobles >= 2 else "PERDIDA"
+                        elif r["linea_alt"] is not None:
+                            es_under = ("UNDER" in cat) or ("Under " in sel_txt)
+                            cat_base = cat.replace(" UNDER", "").strip()
+                            val = (
+                                st["PTS"] if cat_base == "PUNTOS" else
+                                st["REB"] if cat_base == "REBOTES" else
+                                st["AST"] if cat_base == "ASISTENCIAS" else
+                                st.get("FG3M", 0) if cat_base == "TRIPLES" else
+                                st["PTS"] + st["REB"] if cat_base == "P+R" else
+                                st["PTS"] + st["AST"] if cat_base == "P+A" else
+                                st["REB"] + st["AST"] if cat_base == "R+A" else
+                                st["PTS"] + st["REB"] + st["AST"]
+                            )
+                            marc = f"{val} {cat_base}"
+                            res = ("GANADA" if val < r["linea_alt"] else "PERDIDA") if es_under else ("GANADA" if val > r["linea_alt"] else "PERDIDA")
                 if res != "PENDIENTE":
                     c.execute("UPDATE picks SET resultado=?, marcador=? WHERE id=?", (res, marc, r["id"]))
                     liquidados += 1

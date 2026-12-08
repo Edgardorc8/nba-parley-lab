@@ -16,7 +16,11 @@ from excel import generar_excel
 BASE = Path(__file__).parent
 ENTRADA = BASE / "entrada"
 REPORTES = BASE / "reportes"
-CAMPOS = ["partido", "ml_local", "ml_visita", "under_linea", "under_cuota", "over_linea", "over_cuota"]
+CAMPOS = [
+    "partido", "ml_local", "ml_visita",
+    "under_linea", "under_cuota", "over_linea", "over_cuota",
+    "hcap_local_linea", "hcap_local_cuota", "hcap_visita_linea", "hcap_visita_cuota",
+]
 
 
 def archivo_cuotas(fecha):
@@ -143,6 +147,31 @@ def analizar(fecha, log=print):
         lado = M.evaluar_lado(g, proy, cc)
         lado.update(tipo="Ganador (P+)", estado=M.estado("lado", linea, gtd, lado["cuota"], disc=alerta_lado))
         sel.append(lado)
+
+        # Hándicap Estándar (mejor lado por ventaja/prob) + Hándicaps Alternativos (+colchón)
+        h_std_h = M.evaluar_handicap(
+            g, "home", spread, proy, sh, sa, lg, alternativo=False,
+            b2b_h=b2b_h, b2b_a=b2b_a, t34_h=t34_h, t34_a=t34_a,
+        )
+        h_std_a = M.evaluar_handicap(
+            g, "away", spread, proy, sh, sa, lg, alternativo=False,
+            b2b_h=b2b_h, b2b_a=b2b_a, t34_h=t34_h, t34_a=t34_a,
+        )
+        h_std = h_std_h if (h_std_h["ventaja"], h_std_h["prob"]) >= (h_std_a["ventaja"], h_std_a["prob"]) else h_std_a
+        h_std.update(tipo="Hándicap Estándar", estado=M.estado("handicap_std", linea, gtd, None, disc=alerta_lado))
+        sel.append(h_std)
+
+        for lado_hc, lbl_hc, k_pref in (("home", "Hándicap Alt. Local", "hcap_local"),
+                                        ("away", "Hándicap Alt. Visita", "hcap_visita")):
+            c_hc = cc.get(f"{k_pref}_cuota")
+            l_hc = cc.get(f"{k_pref}_linea") if (c_hc or cc.get(f"{k_pref}_linea") is not None) else None
+            rh = M.evaluar_handicap(
+                g, lado_hc, spread, proy, sh, sa, lg, cuota=c_hc, linea_alt=l_hc, alternativo=True,
+                b2b_h=b2b_h, b2b_a=b2b_a, t34_h=t34_h, t34_a=t34_a,
+            )
+            rh.update(tipo=lbl_hc, estado=M.estado("handicap_alt", linea, gtd, rh["cuota"], rh["cuota_est"], disc=alerta_lado))
+            sel.append(rh)
+
         for tipo in ("under", "over"):
             c_manual = cc.get(f"{tipo}_cuota")
             l_manual = cc.get(f"{tipo}_linea") if c_manual else None  # Fix: no congelar línea vieja del CSV
@@ -150,6 +179,28 @@ def analizar(fecha, log=print):
             r.update(tipo=f"Total Alt. {tipo.upper()}",
                      estado=M.estado(tipo, linea, gtd, r["cuota"], r["cuota_est"], disc=alerta_total, prob=r["prob"]))
             sel.append(r)
+
+        # Totales Alternativos por Equipo (Team Totals: mejor lado Under/Over para Local y Visita)
+        for eq_lado, lbl_eq in (("home", "Total Equipo Local Alt."), ("away", "Total Equipo Visita Alt.")):
+            tt_u = M.evaluar_team_total(g, eq_lado, "under", proy, sh, sa, lg)
+            tt_o = M.evaluar_team_total(g, eq_lado, "over", proy, sh, sa, lg)
+            tt_best = tt_u if tt_u["prob"] >= tt_o["prob"] else tt_o
+            tt_best.update(
+                tipo=lbl_eq,
+                estado=M.estado("team_total", linea, gtd, tt_best["cuota"], tt_best["cuota_est"], disc=alerta_total),
+            )
+            sel.append(tt_best)
+
+        # Mercados 1ra Mitad (1H) y 1er Cuarto (1Q)
+        periodos = M.evaluar_periodos(g, proy, sh, sa, lg)
+        for per in periodos:
+            disc_p = alerta_lado if "Hándicap" in per["tipo"] else alerta_total
+            per.update(estado=M.estado("periodo", linea, gtd, per["cuota"], per["cuota_est"], disc=disc_p))
+            sel.append(per)
+
+        escalera_hcap = M.escalera_handicaps(
+            g, proy, sh, sa, lg, b2b_h=b2b_h, b2b_a=b2b_a, t34_h=t34_h, t34_a=t34_a
+        )
 
         # Fase D: Alertas de movimiento brusco de línea (Steam Moves >= 1.5 pts)
         steam = []
@@ -159,9 +210,10 @@ def analizar(fecha, log=print):
         if s_open is not None and spread is not None and abs(spread - s_open) >= 1.5:
             steam.append(f"⚡ STEAM Spread {spread - s_open:+.1f} pts ({s_open}→{spread})")
 
-        props = M.sugerir_props(g, proy, mins, oh + oa, gtd, lg, sh=sh, sa=sa)
+        props = M.sugerir_props(g, proy, mins, oh + oa, gtd, lg, sh=sh, sa=sa, b2b_h=b2b_h, b2b_a=b2b_a)
         analisis.append(dict(g=g, sh=sh, sa=sa, l5h=l5h, l5a=l5a, out=oh + oa, gtd=gtd, gtd_menor=mh + ma,
-                             proy=proy, sel=sel, props=props, casa=cc, cuarentena=bool(gtd),
+                             proy=proy, sel=sel, props=props, escalera_hcap=escalera_hcap, periodos=periodos,
+                             casa=cc, cuarentena=bool(gtd),
                              disc_margen=disc_m, disc_total=disc_t, steam=steam,
                              descanso=dict(home=dh, away=da, b2b_h=b2b_h, b2b_a=b2b_a, t34_h=t34_h, t34_a=t34_a)))
         log(f"  {g['hora']}  {g['partido']:<11} modelo {proy['total']:.2f} | línea {linea} | "

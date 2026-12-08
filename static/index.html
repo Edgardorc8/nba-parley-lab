@@ -319,8 +319,9 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
       const pComb = autoParley.reduce((p, x) => p * x.s.prob, 1);
       const cComb = autoParley.reduce((c, x) => c * x.s.cuota, 1);
 
-      const topCat = (tipo, titulo, icono) => {
-        const lista = todas.filter(x => x.s.tipo === tipo && !bloq(x.s.estado) && x.s.prob >= 0.65).slice(0, 4);
+      const topCat = (tipoMatch, titulo, icono) => {
+        const fn = typeof tipoMatch === 'function' ? tipoMatch : (t => t === tipoMatch);
+        const lista = todas.filter(x => fn(x.s.tipo) && !bloq(x.s.estado) && x.s.prob >= 0.65).slice(0, 4);
         return `<div class="card"><h3>${icono} ${titulo}</h3>${lista.length ? `<table>
       <tr><th>#</th><th>Partido</th><th>Selección</th><th>Cuota</th><th>Prob.</th></tr>
       ${lista.map((x, i) => `<tr><td><b>${i + 1}</b></td><td>${mLogo(x.a.g)}<div class="mut">${x.a.g.hora}</div></td>
@@ -348,8 +349,11 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
     </div>
     <div class="grid3">
       ${topCat('Ganador (P+)', 'Top Ganador (P+)', '🏆')}
+      ${topCat(t => t.startsWith('Hándicap Alt.'), 'Top Hándicap Alt. (+5.5)', '⚖️')}
       ${topCat('Total Alt. UNDER', 'Top Under Protegido (+7.5)', '🛡️')}
       ${topCat('Total Alt. OVER', 'Top Over Protegido (-7.5)', '🔥')}
+      ${topCat(t => t.startsWith('Total Equipo'), 'Top Total por Equipo', '🎯')}
+      ${topCat(t => t.startsWith('1H ') || t.startsWith('1Q '), 'Top 1ra Mitad / 1er Cuarto', '⏱️')}
     </div>
     ${gtdGames.length ? `<div class="card q" style="margin-top:16px">
       <h3>⚠️ Partidos en Cuarentena GTD (esperar confirmación 30 min antes)</h3>
@@ -382,6 +386,18 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
       ${a.sel.map(s => `<tr><td>${s.tipo}</td><td>${s.seleccion}${s.prob_novig ? `<div class="mut">Mercado sin vig: ${pct(s.prob_novig)} (vig ${(s.vig * 100).toFixed(1)}%)</div>` : ''}</td><td>${s.cuota.toFixed(2)}</td>
         <td>${pct(s.prob)}</td><td class="${s.ventaja > 0 ? 'pos' : 'neg'}">${(s.ventaja * 100).toFixed(1)}%</td></tr>
         <tr><td colspan="5">${tag(s.estado)}</td></tr>`).join('')}</table>
+      <details style="margin-top:8px"><summary class="mut" style="cursor:pointer">⚖️ Escalera de Hándicaps (Probabilidad Real y Cuota Justa)</summary>
+        ${(() => {
+          const esc = a.escalera_hcap || {};
+          const filas = [...(esc.home || []), ...(esc.away || [])];
+          return filas.length ? `<table><tr><th>Equipo</th><th>Línea</th><th>Colchón</th><th>Prob.</th><th>Cuota Justa</th><th>Mín. +3%</th><th>≥65%</th></tr>
+          ${filas.map(r => `<tr><td><b>${r.equipo}</b></td><td><b>${r.linea > 0 ? '+' : ''}${r.linea.toFixed(1)}</b></td>
+            <td class="mut">${r.desplazamiento ? '+' + r.desplazamiento.toFixed(1) : 'Mkt'}</td>
+            <td class="${r.cumple_65 ? 'pos' : ''}">${pct(r.prob)}${r.p_push > 0 ? ` <span class="mut">(P ${(r.p_push*100).toFixed(1)}%)</span>` : ''}</td>
+            <td>${r.cuota_justa.toFixed(2)}</td><td>${r.cuota_min_ev.toFixed(2)}</td>
+            <td>${r.cumple_65 ? '<span class="tag ok">SÍ</span>' : '<span class="tag warn">NO</span>'}</td></tr>`).join('')}</table>` : '<p class="mut">Sin escalera disponible.</p>';
+        })()}
+      </details>
       <details style="margin-top:8px"><summary class="mut" style="cursor:pointer">🔍 Auditoría 4 Frentes + Z-Score Doble Escenario</summary>
         <table><tr><th>Métrica</th><th>${g.away.abbr}</th><th>${g.home.abbr}</th></tr>
         <tr><td>1. Pintura / Opp eFG%</td><td>${(a.sa.opp_efg * 100).toFixed(1)}%</td><td>${(a.sh.opp_efg * 100).toFixed(1)}%</td></tr>
@@ -390,7 +406,7 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
         <tr><td>4. Tiros Libres (FTA / Opp FTA)</td><td>${a.sa.fta} / ${a.sa.opp_fta}</td><td>${a.sh.fta} / ${a.sh.opp_fta}</td></tr>
         </table>
         <table><tr><th>Total Alt.</th><th>Δ1 / Δ2</th><th>Z1 / Z2</th><th>Esc.1 / Esc.2</th><th>Ajuste</th></tr>
-        ${a.sel.filter(s => s.tipo.startsWith('Total')).map(s => `<tr><td>${s.seleccion}</td><td>${s.d1} / ${s.d2}</td>
+        ${a.sel.filter(s => s.tipo.startsWith('Total Alt.')).map(s => `<tr><td>${s.seleccion}</td><td>${s.d1} / ${s.d2}</td>
           <td>${s.z1} / ${s.z2}</td><td>${pct(s.p1)} / ${pct(s.p2)}</td><td>${(s.adj * 100).toFixed(1)}% (${s.motivo})</td></tr>`).join('')}
         </table>
       </details></div>`;
@@ -420,7 +436,9 @@ function pintarProps(P) {
     lista = all.filter(p => p.cat === propTab).slice(0, 10);
   }
   const tabs = [['GENERAL','⭐ Top 10 General'],['PUNTOS','🏀 Puntos'],['REBOTES','🧲 Rebotes'],
-                ['ASISTENCIAS','🎯 Asistencias'],['PRA','🔥 PRA'],['R+A','⚡ Reb + Ast']];
+                ['ASISTENCIAS','🎯 Asistencias'],['TRIPLES','👌 Triples (3PM)'],['PRA','🔥 PRA'],
+                ['P+R','💪 Pts + Reb'],['P+A','🧠 Pts + Ast'],['R+A','⚡ Reb + Ast'],
+                ['DOBLE-DOBLE','💎 Doble-Doble'],['PUNTOS UNDER','🛡️ Pts UNDER'],['PRA UNDER','🛡️ PRA UNDER']];
   $('#props').innerHTML = `<div class="card hero">
     <h2>⛹️ Player Props Protegidos — Ranking Top 10</h2>
     <p class="mut">Jugadores sanos con 28+ min/j. En partidos con paliza proyectada (spread ≥ 11.5) se bloquean Puntos y PRA (Filtro Anti-Garbage Time).</p>
@@ -450,9 +468,13 @@ function pintarProps(P) {
 }
 
     function pintarRanking(todas) {
-      const fil = filtro === 'TODOS' ? todas : todas.filter(x => x.s.tipo === filtro);
+      const fil = filtro === 'TODOS' ? todas
+        : filtro === 'Hándicaps' ? todas.filter(x => x.s.tipo.startsWith('Hándicap'))
+        : filtro === 'Total Equipo' ? todas.filter(x => x.s.tipo.startsWith('Total Equipo'))
+        : filtro === '1H / 1Q' ? todas.filter(x => x.s.tipo.startsWith('1H ') || x.s.tipo.startsWith('1Q '))
+        : todas.filter(x => x.s.tipo === filtro);
       $('#ranking').innerHTML = `<div class="filtros">
-    ${['TODOS', 'Ganador (P+)', 'Total Alt. UNDER', 'Total Alt. OVER'].map(f =>
+    ${['TODOS', 'Ganador (P+)', 'Hándicaps', 'Total Alt. UNDER', 'Total Alt. OVER', 'Total Equipo', '1H / 1Q'].map(f =>
         `<button class="${filtro === f ? 'on' : ''}" onclick="filtro='${f}';pintar()">${f}</button>`).join('')}
   </div>
   <table><tr><th>#</th><th>Parley</th><th>Hora</th><th>Partido</th><th>Mercado</th><th>Selección</th><th>Cuota</th><th>Prob. real</th><th>Implícita</th><th>Ventaja</th><th>Estado</th></tr>
@@ -473,12 +495,20 @@ function pintarProps(P) {
 
     function parley(todas) {
       const selJuegos = todas.filter(t => picks.has(t.id)).map(t => ({
-        id: t.id, match: mLogo(t.a.g), texto: t.s.seleccion, cuota: t.s.cuota, prob: t.s.prob
+        id: t.id, partido: t.a.g.partido, tipo: t.s.tipo, linea_alt: t.s.linea_alt,
+        match: mLogo(t.a.g), texto: t.s.seleccion, cuota: t.s.cuota, prob: t.s.prob
       }));
       const selProps = (D?.partidos || []).flatMap(a => (a.props || []).map(p => ({
-        id: `PROP|${p.partido}|${p.jugador}|${p.cat}`,
+        id: `PROP|${p.partido}|${p.jugador}|${p.cat}`, partido: p.partido, cat: p.cat,
         match: mLogo(a.g), texto: `⛹️ ${p.jugador}: ${p.prop}`, cuota: p.cuota, prob: p.prob
       }))).filter(x => picks.has(x.id));
+      const alertasCorr = [];
+      selJuegos.forEach(j => {
+        if (j.tipo.startsWith('Hándicap') && j.linea_alt != null && j.linea_alt <= -8.5) {
+          const choca = selProps.some(p => p.partido === j.partido && ['PUNTOS','PRA','P+R','P+A'].includes(p.cat));
+          if (choca) alertasCorr.push(`⚠️ ${j.partido}: Hándicap amplio (${j.linea_alt}) + Prop OVER de jugador (riesgo de banca en 4Q).`);
+        }
+      });
       const sel = [...selJuegos, ...selProps];
       const prob = sel.reduce((p, t) => p * t.prob, 1), cuota = sel.reduce((c, t) => c * t.cuota, 1);
       const bk = parseFloat(localStorage.getItem('nba_bankroll') || '100');
@@ -508,6 +538,7 @@ function pintarProps(P) {
 
       $('#parley').innerHTML = (sel.length ? `<div class="card hero"><h3><span>Mi Ticket Personalizado (${sel.length} patas)</span>
         <button onclick="picks.clear();pintar()">🗑️ Limpiar</button></h3>
+        ${alertasCorr.length ? `<div class="tag warn" style="display:block;margin-bottom:8px;padding:6px 10px">${alertasCorr.join('<br>')}</div>` : ''}
         <table>${sel.map(t => `<tr><td>${t.match}</td><td><b>${t.texto}</b></td><td>${t.cuota.toFixed(2)}</td><td class="pos">${pct(t.prob)}</td>
         <td><button onclick="picks.delete('${t.id.replace(/'/g,"\\'")}');pintar()">✕</button></td></tr>`).join('')}</table>
         <div class="kpi"><div><span class="mut">Cuota total</span><b>${cuota.toFixed(2)}</b></div>
@@ -518,7 +549,8 @@ function pintarProps(P) {
 
     async function cuotas() {
       const c = await (await fetch('/api/cuotas?fecha=' + fecha.value)).json();
-      const campos = ['ml_local', 'ml_visita', 'under_linea', 'under_cuota', 'over_linea', 'over_cuota'];
+      const campos = ['ml_local', 'ml_visita', 'under_linea', 'under_cuota', 'over_linea', 'over_cuota',
+                      'hcap_local_linea', 'hcap_local_cuota', 'hcap_visita_linea', 'hcap_visita_cuota'];
       $('#cuotas').innerHTML = `<p class="mut">Opcional: solo úsalo si quieres reemplazar alguna cuota de DraftKings por la exacta de TriunfoBet.</p>
     <table><tr><th>Partido</th>${campos.map(k => `<th>${k}</th>`).join('')}</tr>
     ${D.partidos.map(a => `<tr><td>${a.g.partido}</td>${campos.map(k => `<td><input data-p="${a.g.partido}" data-k="${k}" value="${(c[a.g.partido] || {})[k] ?? ''}"></td>`).join('')}</tr>`).join('')}</table>

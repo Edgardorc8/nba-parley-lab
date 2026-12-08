@@ -83,7 +83,7 @@ def generar_excel(analisis, fecha, lg, path):
     filas = []
     for a in analisis:
         for s in a["sel"]:
-            if not s["tipo"].startswith("Total"):
+            if not s["tipo"].startswith("Total Alt."):
                 continue
             filas.append([a["g"]["partido"], a["g"]["dk"]["total"], s["seleccion"], a["proy"]["total"],
                           a["proy"]["l5_total"], s["d1"], s["d2"], s["z1"], s["z2"], s["base1"], s["base2"],
@@ -98,6 +98,23 @@ def generar_excel(analisis, fecha, lg, path):
         ws.conditional_formatting.add(f"N4:O{3 + len(filas)}", ColorScaleRule(
             start_type="num", start_value=0.55, start_color="FEE2E2", mid_type="num", mid_value=0.68,
             mid_color="FEF3C7", end_type="num", end_value=0.80, end_color="D1FAE5"))
+
+    # Hándicaps & Escalera de Probabilidades
+    filas = []
+    for a in analisis:
+        esc = a.get("escalera_hcap") or {}
+        for lado_k, lado_lbl in (("home", "Local"), ("away", "Visita")):
+            for row in esc.get(lado_k, []):
+                filas.append([
+                    a["g"]["partido"], lado_lbl, row["equipo"], row["linea"],
+                    f"+{row['desplazamiento']:.1f}" if row["desplazamiento"] else "Mercado",
+                    row["prob"], row["p_push"], row["cuota_justa"], row["cuota_min_ev"],
+                    "LUZ VERDE (>=65%)" if row["cumple_65"] else "AVISO (<65%)",
+                ])
+    hoja(wb, "Handicaps_Escalera", f"ESCALERA DE HÁNDICAPS — PROBABILIDAD REAL Y CUOTA JUSTA (colchón +{M.COLCHON_HCAP})",
+         ["Partido", "Lado", "Equipo", "Línea", "Colchón", "Prob. Real", "Prob. Push",
+          "Cuota Justa", "Cuota Mín. (+3% EV)", "Regla 65%"],
+         filas, [12, 9, 9, 9, 10, 11, 10, 11, 16, 18], pct=(6, 7), dec=(4, 8, 9))
 
     # L5
     filas = []
